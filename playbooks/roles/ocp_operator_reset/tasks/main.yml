@@ -1,0 +1,247 @@
+---
+# tasks file for ocp_operator_reset
+- name: Validate reset mode and operator selection
+  ansible.builtin.assert:
+    that:
+      - ocp_operator_reset_mode in ['preview', 'reinstall']
+      - ocp_operator_reset_operators is defined
+      - ocp_operator_reset_operators is not string
+      - ocp_operator_reset_operators | length > 0
+    fail_msg: >-
+      ocp_operator_reset requires ocp_operator_reset_mode 'preview' or
+      'reinstall' and a non-empty ocp_operator_reset_operators list (the
+      playbook must normalize a JSON string before including this role).
+
+- name: Validate operator entries
+  loop: "{{ ocp_operator_reset_operators }}"
+  ansible.builtin.assert:
+    that:
+      - item.name is defined
+      - item.name | string | length > 0
+      - item.nsname is not defined or item.nsname | string | length > 0
+      - item.subscription_name is not defined or item.subscription_name | string | length > 0
+    fail_msg: >-
+      Operator entry needs a non-empty 'name' (and a non-empty
+      nsname/subscription_name when present): {{ item }}
+
+- name: Initialize reset collections
+  ansible.builtin.set_fact:
+    reset_subscription_candidates: []
+    reset_csv_candidates: []
+    reset_plan_candidates: []
+    reset_skip_log: []
+    reset_target_namespaces: []
+
+- name: Resolve target namespaces
+  ansible.builtin.set_fact:
+    reset_target_namespaces: >-
+      {{ reset_target_namespaces + [item.nsname | default(ocp_operator_reset_default_namespace)] }}
+  loop: "{{ ocp_operator_reset_operators }}"
+
+- name: Query all Subscriptions
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+  register: reset_subscription_query
+
+- name: Query ClusterServiceVersions in target namespaces
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: "{{ reset_ns_item }}"
+  loop: "{{ reset_target_namespaces | unique | list }}"
+  loop_control:
+    loop_var: reset_ns_item
+  register: reset_csv_query
+
+- name: Query InstallPlans in target namespaces
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: InstallPlan
+    namespace: "{{ reset_ns_item }}"
+  loop: "{{ reset_target_namespaces | unique | list }}"
+  loop_control:
+    loop_var: reset_ns_item
+  register: reset_installplan_query
+
+- name: Query PackageManifests for selected operator packages
+  kubernetes.core.k8s_info:
+    api_version: packages.operators.coreos.com/v1
+    kind: PackageManifest
+    field_selectors:
+      - metadata.name={{ reset_pkg_item }}
+  loop: "{{ ocp_operator_reset_operators | map(attribute='name') | unique | list }}"
+  loop_control:
+    loop_var: reset_pkg_item
+  register: reset_packagemanifest_query
+
+- name: Flatten query results for resolution
+  ansible.builtin.set_fact:
+    reset_subscriptions: "{{ reset_subscription_query.resources | default([]) }}"
+    reset_csvs: "{{ reset_csv_query.results | default([]) | map(attribute='resources') | flatten }}"
+    reset_installplans: "{{ reset_installplan_query.results | default([]) | map(attribute='resources') | flatten }}"
+    reset_packagemanifests: "{{ reset_packagemanifest_query.results | default([]) | map(attribute='resources') | flatten }}"
+
+- name: Resolve reset candidates per selected operator
+  ansible.builtin.include_tasks: resolve_reset_candidates.yml
+  loop: "{{ ocp_operator_reset_operators }}"
+  loop_control:
+    loop_var: reset_operator
+    label: "{{ reset_operator.name }}"
+
+- name: Resolve owned InstallPlans per target namespace
+  ansible.builtin.include_tasks: resolve_reset_plans.yml
+  loop: "{{ reset_target_namespaces | unique | list }}"
+  loop_control:
+    loop_var: reset_ns
+
+- name: Show resolved reset candidates
+  ansible.builtin.debug:
+    msg:
+      subscriptions: "{{ reset_subscription_candidates }}"
+      installplans: "{{ reset_plan_candidates }}"
+      cluster_service_versions: "{{ reset_csv_candidates }}"
+      skipped: "{{ reset_skip_log }}"
+
+- name: Announce preview completion
+  when: ocp_operator_reset_mode == 'preview'
+  ansible.builtin.debug:
+    msg: "ocp_operator_reset preview complete - no objects were modified."
+
+- name: Delete matched Subscriptions
+  # Orphan propagation: plans carry ownerReferences to the creating
+  # Subscription, so a cascading delete would garbage-collect plans this
+  # reset deliberately preserved (shared/external-owned). Plans in the
+  # reset scope are deleted explicitly below instead.
+  when: ocp_operator_reset_mode == 'reinstall'
+  kubernetes.core.k8s:
+    state: absent
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    namespace: "{{ item.namespace }}"
+    name: "{{ item.name }}"
+    delete_options:
+      propagationPolicy: Orphan
+      preconditions:
+        uid: "{{ item.uid }}"
+    wait: true
+    wait_timeout: "{{ ocp_operator_reset_wait_timeout }}"
+  loop: "{{ reset_subscription_candidates }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"
+
+- name: Delete unambiguously owned InstallPlans
+  when: ocp_operator_reset_mode == 'reinstall'
+  kubernetes.core.k8s:
+    state: absent
+    api_version: operators.coreos.com/v1alpha1
+    kind: InstallPlan
+    namespace: "{{ item.namespace }}"
+    name: "{{ item.name }}"
+    delete_options:
+      preconditions:
+        uid: "{{ item.uid }}"
+    wait: true
+    wait_timeout: "{{ ocp_operator_reset_wait_timeout }}"
+  loop: "{{ reset_plan_candidates }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"
+
+# Write-race mitigation: a Subscription created after candidate resolution
+# (or while the deletions above run) could reference a candidate CSV. The
+# UID preconditions guard object identity, not new references, so re-query
+# Subscriptions now and drop any CSV that gained a refererrer.
+- name: Re-check CSV references after Subscription deletion
+  when:
+    - ocp_operator_reset_mode == 'reinstall'
+    - reset_csv_candidates | length > 0
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+  register: reset_recheck_subscription_query
+
+- name: Initialize CSV deletions from the resolved candidates
+  when: ocp_operator_reset_mode == 'reinstall'
+  ansible.builtin.set_fact:
+    reset_csv_deletions: []
+    reset_recheck_subscriptions: "{{ reset_recheck_subscription_query.resources | default([]) }}"
+
+- name: Keep CSVs still unreferenced after Subscription deletion
+  when:
+    - ocp_operator_reset_mode == 'reinstall'
+    - (reset_recheck_subscriptions
+       | selectattr('metadata.namespace', 'equalto', item.namespace)
+       | selectattr('status', 'defined')
+       | selectattr('status.installedCSV', 'defined')
+       | selectattr('status.installedCSV', 'equalto', item.name) | list) | length == 0
+    - (reset_recheck_subscriptions
+       | selectattr('metadata.namespace', 'equalto', item.namespace)
+       | selectattr('status', 'defined')
+       | selectattr('status.currentCSV', 'defined')
+       | selectattr('status.currentCSV', 'equalto', item.name) | list) | length == 0
+  loop: "{{ reset_csv_candidates }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"
+  ansible.builtin.set_fact:
+    reset_csv_deletions: "{{ reset_csv_deletions + [item] }}"
+
+- name: Skip CSVs newly referenced after resolution (fail closed)
+  when:
+    - ocp_operator_reset_mode == 'reinstall'
+    - ((reset_recheck_subscriptions
+       | selectattr('metadata.namespace', 'equalto', item.namespace)
+       | selectattr('status', 'defined')
+       | selectattr('status.installedCSV', 'defined')
+       | selectattr('status.installedCSV', 'equalto', item.name) | list)
+       + (reset_recheck_subscriptions
+          | selectattr('metadata.namespace', 'equalto', item.namespace)
+          | selectattr('status', 'defined')
+          | selectattr('status.currentCSV', 'defined')
+          | selectattr('status.currentCSV', 'equalto', item.name) | list)) | length > 0
+  loop: "{{ reset_csv_candidates }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': '',
+        'namespace': item.namespace,
+        'object': 'ClusterServiceVersion',
+        'reason': 'skipped-csv-newly-referenced',
+        'detail': (reset_recheck_subscriptions
+                   | selectattr('metadata.namespace', 'equalto', item.namespace)
+                   | selectattr('status', 'defined')
+                   | selectattr('status.installedCSV', 'defined')
+                   | selectattr('status.installedCSV', 'equalto', item.name)
+                   | map(attribute='metadata.name') | list)
+                  + (reset_recheck_subscriptions
+                     | selectattr('metadata.namespace', 'equalto', item.namespace)
+                     | selectattr('status', 'defined')
+                     | selectattr('status.currentCSV', 'defined')
+                     | selectattr('status.currentCSV', 'equalto', item.name)
+                     | map(attribute='metadata.name') | list)
+      }] }}
+
+- name: Show CSV deletions after the reference re-check
+  when: ocp_operator_reset_mode == 'reinstall'
+  ansible.builtin.debug:
+    msg:
+      csv_deletions: "{{ reset_csv_deletions }}"
+      newly_skipped: "{{ reset_skip_log | selectattr('reason', 'equalto', 'skipped-csv-newly-referenced') | list }}"
+
+- name: Delete owned ClusterServiceVersions
+  when: ocp_operator_reset_mode == 'reinstall'
+  kubernetes.core.k8s:
+    state: absent
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: "{{ item.namespace }}"
+    name: "{{ item.name }}"
+    delete_options:
+      preconditions:
+        uid: "{{ item.uid }}"
+    wait: true
+    wait_timeout: "{{ ocp_operator_reset_wait_timeout }}"
+  loop: "{{ reset_csv_deletions }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"

@@ -1,0 +1,55 @@
+---
+# A matched Subscription whose status carries neither installedCSV nor
+# currentCSV falls back to authoritative catalog ownership (PackageManifest
+# currentCSV names) - a safe fallback: unique match only, then the standard
+# copied/reference/ownerReferences vetting applies.
+ocp_operator_reset_operators:
+  - name: kubernetes-nmstate-operator
+    catalog: redhat-operators
+    nsname: openshift-nmstate
+
+reset_namespaces: [openshift-nmstate]
+
+reset_subscriptions:
+  - metadata: {name: kubernetes-nmstate-operator, namespace: openshift-nmstate, uid: sub-uid-1}
+    spec: {name: kubernetes-nmstate-operator, channel: stable}
+    status: {state: UpgradePending}
+
+reset_csvs:
+  - metadata: {name: kubernetes-nmstate-operator.v4.19.0, namespace: openshift-nmstate, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-nmstate, namespace: openshift-nmstate, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [kubernetes-nmstate-operator.v4.19.0]
+      approved: true
+
+reset_packagemanifests:
+  - metadata: {name: kubernetes-nmstate-operator}
+    status:
+      catalogSource: redhat-operators
+      channels:
+        - {name: stable, currentCSV: kubernetes-nmstate-operator.v4.19.0}
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: kubernetes-nmstate-operator
+      namespace: openshift-nmstate
+      uid: sub-uid-1
+      package: kubernetes-nmstate-operator
+  reset_csv_candidates:
+    - name: kubernetes-nmstate-operator.v4.19.0
+      namespace: openshift-nmstate
+      uid: csv-uid-1
+  reset_plan_candidates:
+    - name: install-nmstate
+      namespace: openshift-nmstate
+      uid: plan-uid-1
+  reset_skip_log:
+    - operator: kubernetes-nmstate-operator
+      namespace: openshift-nmstate
+      object: ClusterServiceVersion
+      reason: note-csv-resolved-via-catalog-ownership
+      detail: subscription status carries neither installedCSV nor currentCSV; CSV resolved via PackageManifest

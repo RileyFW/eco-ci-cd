@@ -1,0 +1,59 @@
+---
+# Happy path: the selected operator has exactly one matching subscription
+# (its metadata.name matches subscription_name), an installed CSV and one
+# owned InstallPlan. A same-named subscription for a DIFFERENT package in
+# another namespace must never be matched (spec.name is authoritative),
+# and a statusless unrelated Subscription in the namespace must neither
+# break the guarded queries nor act as a reference.
+ocp_operator_reset_operators:
+  - name: advanced-cluster-management
+    catalog: redhat-operators
+    nsname: open-cluster-management
+    subscription_name: acm-operator-subscription
+
+reset_namespaces: [open-cluster-management]
+
+reset_subscriptions:
+  - metadata: {name: acm-operator-subscription, namespace: open-cluster-management, uid: sub-uid-1}
+    spec: {name: advanced-cluster-management, channel: release-2.15}
+    status:
+      currentCSV: acm.v2.17.0
+      installedCSV: acm.v2.17.0
+      installPlanRef: {name: install-acm, namespace: open-cluster-management, uid: plan-uid-1}
+  - metadata: {name: acm-operator-subscription, namespace: openshift-operators, uid: sub-uid-2}
+    spec: {name: some-other-package, channel: stable}
+    status: {currentCSV: other.v1.0.0, installedCSV: other.v1.0.0}
+  - metadata: {name: unrelated-app, namespace: open-cluster-management, uid: sub-uid-3}
+    spec: {name: unrelated-package}
+
+reset_csvs:
+  - metadata: {name: acm.v2.17.0, namespace: open-cluster-management, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: other.v1.0.0, namespace: openshift-operators, uid: csv-uid-2}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-acm, namespace: open-cluster-management, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [acm.v2.17.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: acm-operator-subscription
+      namespace: open-cluster-management
+      uid: sub-uid-1
+      package: advanced-cluster-management
+  reset_csv_candidates:
+    - name: acm.v2.17.0
+      namespace: open-cluster-management
+      uid: csv-uid-1
+  reset_plan_candidates:
+    - name: install-acm
+      namespace: open-cluster-management
+      uid: plan-uid-1
+  reset_skip_log: []

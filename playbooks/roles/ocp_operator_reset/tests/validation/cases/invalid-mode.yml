@@ -1,0 +1,8 @@
+---
+# The role must fail closed on an invalid mode before touching anything.
+ocp_operator_reset_mode: bogus
+ocp_operator_reset_operators:
+  - name: some-operator
+    nsname: some-ns
+
+expect_failure: true

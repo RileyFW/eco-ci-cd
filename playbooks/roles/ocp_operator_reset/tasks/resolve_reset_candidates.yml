@@ -1,0 +1,204 @@
+---
+# Pure per-operator reset candidate resolution for ocp_operator_reset.
+# No cluster access happens here: every input is a fact set by
+# tasks/main.yml (or a unit-test fixture), so the ownership and
+# partial-state logic can be exercised without a live cluster.
+#
+# Inputs (per include):
+#   reset_operator - selected operator entry (name; optional nsname,
+#                    subscription_name)
+# Shared inputs:
+#   ocp_operator_reset_default_namespace - role default namespace
+#   reset_subscriptions    - every Subscription (k8s_info result shape)
+#   reset_csvs             - ClusterServiceVersions in target namespaces
+#   reset_packagemanifests - PackageManifests of the selected packages
+#   reset_subscription_candidates / reset_csv_candidates / reset_skip_log -
+#     collections accumulated across operators so far
+# Appends to reset_subscription_candidates, reset_csv_candidates and
+# reset_skip_log. Fail-closed: anything ambiguous or externally owned is
+# logged and skipped.
+#
+# CSV name resolution order:
+#   1. matched Subscription status - BOTH installedCSV and currentCSV when
+#      distinct, so a failed upgrade resets both the running and the broken
+#      CSV. Each name is then vetted independently by resolve_reset_csv.yml.
+#   2. when the Subscription reports neither, or no Subscription exists:
+#      authoritative package ownership (PackageManifest channel currentCSV
+#      names matched against CSVs present in the namespace), unique match
+#      only.
+
+- name: Reset per-operator state
+  ansible.builtin.set_fact:
+    reset_op_ns: "{{ reset_operator.nsname | default(ocp_operator_reset_default_namespace) }}"
+    reset_op_package: "{{ reset_operator.name | string }}"
+    reset_op_sub_name: "{{ reset_operator.subscription_name | default(reset_operator.name) | string }}"
+    reset_op_sub: {}
+    reset_op_sub_matches: []
+    reset_op_csv_names: []
+    reset_op_package_csvs: []
+    reset_op_orphan_csv_matches: []
+
+- name: Find Subscriptions for this package in the target namespace
+  ansible.builtin.set_fact:
+    reset_op_sub_matches: >-
+      {{ reset_subscriptions
+         | selectattr('metadata.namespace', 'equalto', reset_op_ns)
+         | selectattr('spec.name', 'defined')
+         | selectattr('spec.name', 'equalto', reset_op_package)
+         | list }}
+
+- name: Skip operator on duplicate subscription matches (fail closed)
+  when: reset_op_sub_matches | length > 1
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'Subscription',
+        'reason': 'ambiguous-multiple-subscriptions-match-package',
+        'detail': reset_op_sub_matches | map(attribute='metadata.name') | list
+      }] }}
+
+- name: Accept the matched Subscription as a deletion candidate
+  when: reset_op_sub_matches | length == 1
+  ansible.builtin.set_fact:
+    reset_op_sub: "{{ reset_op_sub_matches[0] }}"
+    reset_subscription_candidates: >-
+      {{ reset_subscription_candidates + [{
+        'name': reset_op_sub_matches[0].metadata.name,
+        'namespace': reset_op_sub_matches[0].metadata.namespace,
+        'uid': reset_op_sub_matches[0].metadata.uid,
+        'package': reset_op_package
+      }] }}
+
+- name: Note when the matched Subscription name differs from the requested one
+  when:
+    - reset_op_sub_matches | length == 1
+    - reset_op_sub.metadata.name != reset_op_sub_name
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'Subscription',
+        'reason': 'note-subscription-name-differs',
+        'detail': reset_op_sub.metadata.name
+      }] }}
+
+- name: Resolve CSV names from the matched Subscription status
+  when: reset_op_sub_matches | length == 1
+  ansible.builtin.set_fact:
+    reset_op_csv_names: >-
+      {{ [reset_op_sub_matches[0].status.installedCSV | default(''),
+          reset_op_sub_matches[0].status.currentCSV | default('')]
+         | unique | select | list }}
+
+- name: Collect current CSV names for this package from PackageManifests
+  ansible.builtin.set_fact:
+    reset_op_package_csvs: >-
+      {{ reset_packagemanifests
+         | selectattr('metadata.name', 'equalto', reset_op_package)
+         | selectattr('status', 'defined')
+         | selectattr('status.channels', 'defined')
+         | map(attribute='status.channels')
+         | flatten
+         | selectattr('currentCSV', 'defined')
+         | map(attribute='currentCSV')
+         | unique | list }}
+
+- name: Match package CSV names against CSVs present in the namespace
+  ansible.builtin.set_fact:
+    reset_op_orphan_csv_matches: >-
+      {{ reset_csvs
+         | selectattr('metadata.namespace', 'equalto', reset_op_ns)
+         | selectattr('metadata.name', 'in', reset_op_package_csvs)
+         | list }}
+
+- name: Fall back to catalog ownership when the Subscription reports no CSV
+  when:
+    - reset_op_sub_matches | length == 1
+    - reset_op_csv_names | length == 0
+  block:
+    - name: Accept a unique catalog-ownership match
+      when: reset_op_orphan_csv_matches | length == 1
+      ansible.builtin.set_fact:
+        reset_op_csv_names: ["{{ reset_op_orphan_csv_matches[0].metadata.name }}"]
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'ClusterServiceVersion',
+            'reason': 'note-csv-resolved-via-catalog-ownership',
+            'detail': 'subscription status carries neither installedCSV nor currentCSV; CSV resolved via PackageManifest'
+          }] }}
+
+    - name: Skip ambiguous catalog-ownership matches (fail closed)
+      when: reset_op_orphan_csv_matches | length > 1
+      ansible.builtin.set_fact:
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'ClusterServiceVersion',
+            'reason': 'ambiguous-multiple-csvs-match-package',
+            'detail': reset_op_orphan_csv_matches | map(attribute='metadata.name') | list
+          }] }}
+
+    - name: Note when no CSV can be resolved for the matched Subscription
+      when: reset_op_orphan_csv_matches | length == 0
+      ansible.builtin.set_fact:
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'ClusterServiceVersion',
+            'reason': 'note-subscription-reports-no-csv',
+            'detail': 'neither subscription status nor PackageManifest ownership resolves a CSV'
+          }] }}
+
+- name: Identify orphaned CSVs through authoritative package ownership
+  when: reset_op_sub_matches | length == 0
+  block:
+    - name: Accept a unique orphaned CSV match
+      when: reset_op_orphan_csv_matches | length == 1
+      ansible.builtin.set_fact:
+        reset_op_csv_names: ["{{ reset_op_orphan_csv_matches[0].metadata.name }}"]
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'Subscription',
+            'reason': 'note-orphaned-partial-state',
+            'detail': 'no Subscription matches; CSV resolved via PackageManifest'
+          }] }}
+
+    - name: Skip ambiguous orphaned CSV matches (fail closed)
+      when: reset_op_orphan_csv_matches | length > 1
+      ansible.builtin.set_fact:
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'ClusterServiceVersion',
+            'reason': 'ambiguous-multiple-csvs-match-package',
+            'detail': reset_op_orphan_csv_matches | map(attribute='metadata.name') | list
+          }] }}
+
+    - name: Note when no CSV of this package is present
+      when: reset_op_orphan_csv_matches | length == 0
+      ansible.builtin.set_fact:
+        reset_skip_log: >-
+          {{ reset_skip_log + [{
+            'operator': reset_op_package,
+            'namespace': reset_op_ns,
+            'object': 'ClusterServiceVersion',
+            'reason': 'note-no-csv-present',
+            'detail': 'operator not installed in this namespace; nothing to reset'
+          }] }}
+
+- name: Vet each resolved CSV name
+  ansible.builtin.include_tasks: resolve_reset_csv.yml
+  loop: "{{ reset_op_csv_names }}"
+  loop_control:
+    loop_var: reset_op_csv_name
+    label: "{{ reset_op_csv_name }}"

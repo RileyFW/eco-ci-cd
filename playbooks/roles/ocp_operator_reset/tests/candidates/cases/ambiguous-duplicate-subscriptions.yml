@@ -1,0 +1,51 @@
+---
+# Fail closed on duplicates: two Subscriptions match the same package in
+# the same namespace. Nothing is deleted for the operator - neither
+# Subscription nor CSV - and the ambiguity is logged. The InstallPlan is
+# also skipped because no CSV entered the reset scope.
+ocp_operator_reset_operators:
+  - name: metallb-operator
+    catalog: redhat-operators
+    nsname: metallb-system
+
+reset_namespaces: [metallb-system]
+
+reset_subscriptions:
+  - metadata: {name: metallb-subscription-a, namespace: metallb-system, uid: sub-uid-1}
+    spec: {name: metallb-operator, channel: stable}
+    status:
+      currentCSV: metallb.v1.0.0
+      installedCSV: metallb.v1.0.0
+      installPlanRef: {name: install-metallb, namespace: metallb-system, uid: plan-uid-1}
+  - metadata: {name: metallb-subscription-b, namespace: metallb-system, uid: sub-uid-2}
+    spec: {name: metallb-operator, channel: stable}
+    status: {currentCSV: metallb.v1.0.0, installedCSV: metallb.v1.0.0}
+
+reset_csvs:
+  - metadata: {name: metallb.v1.0.0, namespace: metallb-system, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-metallb, namespace: metallb-system, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [metallb.v1.0.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates: []
+  reset_csv_candidates: []
+  reset_plan_candidates: []
+  reset_skip_log:
+    - operator: metallb-operator
+      namespace: metallb-system
+      object: Subscription
+      reason: ambiguous-multiple-subscriptions-match-package
+      detail: [metallb-subscription-a, metallb-subscription-b]
+    - operator: ""
+      namespace: metallb-system
+      object: InstallPlan
+      reason: skipped-plan-csvs-outside-reset-scope
+      detail: [metallb.v1.0.0]

@@ -1,0 +1,135 @@
+---
+# Pure per-CSV vetting for ocp_operator_reset, included once per resolved
+# CSV name by resolve_reset_candidates.yml. No cluster access: every input
+# is a fact set by tasks/main.yml (or a unit-test fixture).
+#
+# A CSV name is a deletion candidate only when the CSV is present in the
+# namespace, is not a copy (status.phase 'Copied' or an olm.copiedFrom
+# marker), is not referenced (installedCSV or currentCSV) by any other
+# Subscription in the namespace, and carries no ownerReferences - OLM sets
+# none on the objects it manages, so presence means an external manager.
+# Everything else is logged and skipped (fail closed).
+#
+# Inputs (per include):
+#   reset_op_csv_name - CSV name to vet
+#   reset_op_ns / reset_op_sub / reset_op_package - operator scope
+# Shared inputs:
+#   reset_csvs, reset_subscriptions - k8s_info result shapes
+#   reset_csv_candidates / reset_skip_log - collections so far
+# Appends to reset_csv_candidates / reset_skip_log.
+
+- name: Reset per-CSV state
+  ansible.builtin.set_fact:
+    reset_op_csv_obj: {}
+    reset_op_csv_copied: false
+    reset_op_csv_referrers: []
+
+- name: Find this CSV in the namespace
+  ansible.builtin.set_fact:
+    reset_op_csv_obj: >-
+      {{ reset_csvs
+         | selectattr('metadata.namespace', 'equalto', reset_op_ns)
+         | selectattr('metadata.name', 'equalto', reset_op_csv_name)
+         | list
+         | first
+         | default({}) }}
+
+- name: Note when the resolved CSV is not present in the namespace
+  when: reset_op_csv_obj.metadata.name is not defined
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'ClusterServiceVersion',
+        'reason': 'note-csv-not-present',
+        'detail': reset_op_csv_name
+      }] }}
+
+- name: Detect copied CSVs (status phase or olm.copiedFrom marker)
+  when: reset_op_csv_obj.metadata.name is defined
+  ansible.builtin.set_fact:
+    reset_op_csv_copied: >-
+      {{ (reset_op_csv_obj.status.phase | default('')) == 'Copied'
+         or (reset_op_csv_obj.metadata.labels['olm.copiedFrom'] | default('')) != ''
+         or (reset_op_csv_obj.metadata.annotations['olm.copiedFrom'] | default('')) != '' }}
+
+- name: Find other Subscriptions referencing this CSV
+  when:
+    - reset_op_csv_obj.metadata.name is defined
+    - not reset_op_csv_copied
+  ansible.builtin.set_fact:
+    reset_op_csv_referrers: >-
+      {{ (reset_subscriptions
+          | selectattr('metadata.namespace', 'equalto', reset_op_ns)
+          | rejectattr('metadata.name', 'equalto', reset_op_sub.metadata.name | default(''))
+          | selectattr('status', 'defined')
+          | selectattr('status.installedCSV', 'defined')
+          | selectattr('status.installedCSV', 'equalto', reset_op_csv_name)
+          | list)
+         + (reset_subscriptions
+            | selectattr('metadata.namespace', 'equalto', reset_op_ns)
+            | rejectattr('metadata.name', 'equalto', reset_op_sub.metadata.name | default(''))
+            | selectattr('status', 'defined')
+            | selectattr('status.currentCSV', 'defined')
+            | selectattr('status.currentCSV', 'equalto', reset_op_csv_name)
+            | list) }}
+
+- name: Skip copied CSVs (fail closed)
+  when:
+    - reset_op_csv_obj.metadata.name is defined
+    - reset_op_csv_copied
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'ClusterServiceVersion',
+        'reason': 'skipped-copied-csv',
+        'detail': reset_op_csv_name
+      }] }}
+
+- name: Skip CSVs referenced by other Subscriptions (fail closed)
+  when:
+    - reset_op_csv_obj.metadata.name is defined
+    - not reset_op_csv_copied
+    - reset_op_csv_referrers | length > 0
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'ClusterServiceVersion',
+        'reason': 'skipped-csv-referenced-by-other-subscription',
+        'detail': reset_op_csv_referrers | map(attribute='metadata.name') | unique | list
+      }] }}
+
+- name: Skip CSVs with external ownerReferences (fail closed)
+  when:
+    - reset_op_csv_obj.metadata.name is defined
+    - not reset_op_csv_copied
+    - reset_op_csv_referrers | length == 0
+    - reset_op_csv_obj.metadata.ownerReferences | default([]) | length > 0
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': reset_op_package,
+        'namespace': reset_op_ns,
+        'object': 'ClusterServiceVersion',
+        'reason': 'skipped-csv-owned-externally',
+        'detail': reset_op_csv_obj.metadata.ownerReferences
+      }] }}
+
+- name: Accept the owned CSV as a deletion candidate
+  when:
+    - reset_op_csv_obj.metadata.name is defined
+    - not reset_op_csv_copied
+    - reset_op_csv_referrers | length == 0
+    - reset_op_csv_obj.metadata.ownerReferences | default([]) | length == 0
+  ansible.builtin.set_fact:
+    reset_csv_candidates: >-
+      {{ reset_csv_candidates + [{
+        'name': reset_op_csv_obj.metadata.name,
+        'namespace': reset_op_csv_obj.metadata.namespace,
+        'uid': reset_op_csv_obj.metadata.uid
+      }] }}

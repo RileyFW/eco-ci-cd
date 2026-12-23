@@ -1,0 +1,53 @@
+---
+# A CSV referenced by another Subscription in the same namespace is never
+# deleted. The operator's own Subscription is still a candidate, but its
+# CSV and InstallPlan are skipped and the blocking subscription is logged.
+# The other subscription targets a DIFFERENT package, so it is not a
+# duplicate match for this operator.
+ocp_operator_reset_operators:
+  - name: local-storage-operator
+    catalog: redhat-operators
+    nsname: openshift-local-storage
+
+reset_namespaces: [openshift-local-storage]
+
+reset_subscriptions:
+  - metadata: {name: local-storage-operator, namespace: openshift-local-storage, uid: sub-uid-1}
+    spec: {name: local-storage-operator, channel: stable}
+    status: {currentCSV: lso.v4.19.0, installedCSV: lso.v4.19.0}
+  - metadata: {name: manual-lso-subscription, namespace: openshift-local-storage, uid: sub-uid-2}
+    spec: {name: local-storage-operator-manual, channel: stable}
+    status: {currentCSV: lso.v4.19.0, installedCSV: lso.v4.19.0}
+
+reset_csvs:
+  - metadata: {name: lso.v4.19.0, namespace: openshift-local-storage, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-lso, namespace: openshift-local-storage, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [lso.v4.19.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: local-storage-operator
+      namespace: openshift-local-storage
+      uid: sub-uid-1
+      package: local-storage-operator
+  reset_csv_candidates: []
+  reset_plan_candidates: []
+  reset_skip_log:
+    - operator: local-storage-operator
+      namespace: openshift-local-storage
+      object: ClusterServiceVersion
+      reason: skipped-csv-referenced-by-other-subscription
+      detail: [manual-lso-subscription]
+    - operator: ""
+      namespace: openshift-local-storage
+      object: InstallPlan
+      reason: skipped-plan-csvs-outside-reset-scope
+      detail: [lso.v4.19.0]

@@ -1,0 +1,85 @@
+---
+# Dependency handling: two selected operators share one namespace. An
+# InstallPlan installing both operators' CSVs is unambiguously owned by the
+# reset and is deleted; a plan that also installs an unselected operator's
+# CSV is skipped.
+ocp_operator_reset_operators:
+  - name: operator-a
+    catalog: redhat-operators
+    nsname: shared-ns
+  - name: operator-b
+    catalog: redhat-operators
+    nsname: shared-ns
+
+reset_namespaces: [shared-ns]
+
+reset_subscriptions:
+  - metadata: {name: operator-a, namespace: shared-ns, uid: sub-uid-a}
+    spec: {name: operator-a, channel: stable}
+    status:
+      currentCSV: a.v1.0.0
+      installedCSV: a.v1.0.0
+      installPlanRef: {name: install-ab, namespace: shared-ns, uid: plan-uid-ab}
+  - metadata: {name: operator-b, namespace: shared-ns, uid: sub-uid-b}
+    spec: {name: operator-b, channel: stable}
+    status:
+      currentCSV: b.v1.0.0
+      installedCSV: b.v1.0.0
+      installPlanRef: {name: install-ab, namespace: shared-ns, uid: plan-uid-ab}
+
+reset_csvs:
+  - metadata: {name: a.v1.0.0, namespace: shared-ns, uid: csv-uid-a}
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: b.v1.0.0, namespace: shared-ns, uid: csv-uid-b}
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: c.v1.0.0, namespace: shared-ns, uid: csv-uid-c}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata:
+      name: install-ab
+      namespace: shared-ns
+      uid: plan-uid-ab
+      ownerReferences:
+        - {apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: operator-a, uid: sub-uid-a}
+        - {apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: operator-b, uid: sub-uid-b}
+    spec:
+      clusterServiceVersionNames: [a.v1.0.0, b.v1.0.0]
+      approved: true
+  - metadata: {name: install-ac, namespace: shared-ns, uid: plan-uid-ac}
+    spec:
+      clusterServiceVersionNames: [a.v1.0.0, c.v1.0.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: operator-a
+      namespace: shared-ns
+      uid: sub-uid-a
+      package: operator-a
+    - name: operator-b
+      namespace: shared-ns
+      uid: sub-uid-b
+      package: operator-b
+  reset_csv_candidates:
+    - name: a.v1.0.0
+      namespace: shared-ns
+      uid: csv-uid-a
+    - name: b.v1.0.0
+      namespace: shared-ns
+      uid: csv-uid-b
+  reset_plan_candidates:
+    - name: install-ab
+      namespace: shared-ns
+      uid: plan-uid-ab
+  reset_skip_log:
+    - operator: ""
+      namespace: shared-ns
+      object: InstallPlan
+      reason: skipped-plan-csvs-outside-reset-scope
+      detail: [c.v1.0.0]

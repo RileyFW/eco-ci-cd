@@ -1,0 +1,134 @@
+---
+# Owner reference handling: a plan owned by a selected Subscription
+# (kind/apiVersion of the Subscription type, name/uid exactly matching a
+# candidate) is internal and deleted; plans owned by a non-candidate
+# Subscription, by a mismatched name/uid pair, or by a foreign kind are
+# preserved fail-closed. The legacy status.installplan reference and the
+# statusless unrelated Subscription behave as before.
+ocp_operator_reset_operators:
+  - name: cluster-logging
+    catalog: redhat-operators
+    nsname: openshift-logging
+
+reset_namespaces: [openshift-logging]
+
+reset_subscriptions:
+  - metadata: {name: cluster-logging, namespace: openshift-logging, uid: sub-uid-1}
+    spec: {name: cluster-logging, channel: stable}
+    status: {currentCSV: clo.v6.4.0, installedCSV: clo.v6.3.0}
+  - metadata: {name: unrelated-operator, namespace: openshift-logging, uid: sub-uid-2}
+    spec: {name: unrelated-operator}
+    status:
+      currentCSV: unrelated.v1.0.0
+      installplan: {name: install-legacy-ref, namespace: openshift-logging, uid: plan-uid-legacy}
+  - metadata: {name: statusless-app, namespace: openshift-logging, uid: sub-uid-3}
+    spec: {name: statusless-package}
+
+reset_csvs:
+  - metadata:
+      name: clo.v6.3.0
+      namespace: openshift-logging
+      uid: csv-uid-owned
+      ownerReferences: [{apiVersion: v1, kind: CustomController, name: external-manager, uid: ext-uid-1}]
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: clo.v6.4.0, namespace: openshift-logging, uid: csv-uid-clean}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-clean, namespace: openshift-logging, uid: plan-uid-clean}
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata:
+      name: install-sub-owned
+      namespace: openshift-logging
+      uid: plan-uid-sub-owned
+      ownerReferences: [{apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: cluster-logging, uid: sub-uid-1}]
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata: {name: install-legacy-ref, namespace: openshift-logging, uid: plan-uid-legacy}
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata:
+      name: install-other-sub-owned
+      namespace: openshift-logging
+      uid: plan-uid-other-sub
+      ownerReferences: [{apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: unrelated-operator, uid: sub-uid-2}]
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata:
+      name: install-owned
+      namespace: openshift-logging
+      uid: plan-uid-owned
+      ownerReferences: [{apiVersion: v1, kind: CustomController, name: external-manager, uid: ext-uid-2}]
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata:
+      name: install-spoofed-ref
+      namespace: openshift-logging
+      uid: plan-uid-spoofed
+      ownerReferences: [{apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: cluster-logging, uid: sub-uid-spoofed}]
+    spec:
+      clusterServiceVersionNames: [clo.v6.4.0]
+      approved: true
+  - metadata: {name: install-stale, namespace: openshift-logging, uid: plan-uid-stale}
+    spec:
+      clusterServiceVersionNames: [clo.v6.3.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: cluster-logging
+      namespace: openshift-logging
+      uid: sub-uid-1
+      package: cluster-logging
+  reset_csv_candidates:
+    - name: clo.v6.4.0
+      namespace: openshift-logging
+      uid: csv-uid-clean
+  reset_plan_candidates:
+    - name: install-clean
+      namespace: openshift-logging
+      uid: plan-uid-clean
+    - name: install-sub-owned
+      namespace: openshift-logging
+      uid: plan-uid-sub-owned
+  reset_skip_log:
+    - operator: cluster-logging
+      namespace: openshift-logging
+      object: ClusterServiceVersion
+      reason: skipped-csv-owned-externally
+      detail: [{apiVersion: v1, kind: CustomController, name: external-manager, uid: ext-uid-1}]
+    - operator: ""
+      namespace: openshift-logging
+      object: InstallPlan
+      reason: skipped-plan-csvs-outside-reset-scope
+      detail: [clo.v6.3.0]
+    - operator: ""
+      namespace: openshift-logging
+      object: InstallPlan
+      reason: skipped-plan-referenced-by-other-subscription
+      detail: [unrelated-operator]
+    - operator: ""
+      namespace: openshift-logging
+      object: InstallPlan
+      reason: skipped-plan-owned-externally
+      detail: [{apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: unrelated-operator, uid: sub-uid-2}]
+    - operator: ""
+      namespace: openshift-logging
+      object: InstallPlan
+      reason: skipped-plan-owned-externally
+      detail: [{apiVersion: v1, kind: CustomController, name: external-manager, uid: ext-uid-2}]
+    - operator: ""
+      namespace: openshift-logging
+      object: InstallPlan
+      reason: skipped-plan-owned-externally
+      detail: [{apiVersion: operators.coreos.com/v1alpha1, kind: Subscription, name: cluster-logging, uid: sub-uid-spoofed}]

@@ -1,0 +1,7 @@
+---
+# defaults file for ocp_operator_reset
+# Namespace used when a selected operator entry carries no nsname.
+# openshift-operators is OLM's conventional global operator namespace.
+ocp_operator_reset_default_namespace: openshift-operators
+# Seconds to wait for each object deletion to complete.
+ocp_operator_reset_wait_timeout: 600

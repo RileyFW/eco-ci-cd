@@ -1,0 +1,42 @@
+---
+# A unique package+namespace match is used even when its metadata.name
+# differs from the entry's subscription_name; the difference is logged as
+# a note and the reset proceeds.
+ocp_operator_reset_operators:
+  - name: multicluster-engine
+    catalog: redhat-operators
+    nsname: multicluster-engine
+    subscription_name: multicluster-engine
+
+reset_namespaces: [multicluster-engine]
+
+reset_subscriptions:
+  - metadata: {name: mce-renamed-subscription, namespace: multicluster-engine, uid: sub-uid-1}
+    spec: {name: multicluster-engine, channel: stable-2.10}
+    status: {currentCSV: mce.v2.10.0, installedCSV: mce.v2.10.0}
+
+reset_csvs:
+  - metadata: {name: mce.v2.10.0, namespace: multicluster-engine, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans: []
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: mce-renamed-subscription
+      namespace: multicluster-engine
+      uid: sub-uid-1
+      package: multicluster-engine
+  reset_csv_candidates:
+    - name: mce.v2.10.0
+      namespace: multicluster-engine
+      uid: csv-uid-1
+  reset_plan_candidates: []
+  reset_skip_log:
+    - operator: multicluster-engine
+      namespace: multicluster-engine
+      object: Subscription
+      reason: note-subscription-name-differs
+      detail: mce-renamed-subscription

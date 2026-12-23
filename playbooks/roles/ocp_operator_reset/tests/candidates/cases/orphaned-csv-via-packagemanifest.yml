@@ -1,0 +1,49 @@
+---
+# Orphaned partial state: no Subscription exists for the package, but a CSV
+# named as a currentCSV in the package's PackageManifest channels is
+# present in the namespace. The CSV is resolved via that authoritative
+# package ownership and reset; no Subscription candidate is produced.
+ocp_operator_reset_operators:
+  - name: ptp-operator
+    catalog: redhat-operators
+    nsname: openshift-ptp
+
+reset_namespaces: [openshift-ptp]
+
+reset_subscriptions: []
+
+reset_csvs:
+  - metadata: {name: ptp-operator.v4.19.0, namespace: openshift-ptp, uid: csv-uid-1}
+    spec: {}
+    status: {phase: Succeeded}
+
+reset_installplans:
+  - metadata: {name: install-ptp, namespace: openshift-ptp, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [ptp-operator.v4.19.0]
+      approved: true
+
+reset_packagemanifests:
+  - metadata: {name: ptp-operator}
+    status:
+      catalogSource: redhat-operators
+      channels:
+        - {name: stable, currentCSV: ptp-operator.v4.19.0}
+        - {name: "4.19", currentCSV: ptp-operator.v4.19.0-old}
+
+expected_facts:
+  reset_subscription_candidates: []
+  reset_csv_candidates:
+    - name: ptp-operator.v4.19.0
+      namespace: openshift-ptp
+      uid: csv-uid-1
+  reset_plan_candidates:
+    - name: install-ptp
+      namespace: openshift-ptp
+      uid: plan-uid-1
+  reset_skip_log:
+    - operator: ptp-operator
+      namespace: openshift-ptp
+      object: Subscription
+      reason: note-orphaned-partial-state
+      detail: no Subscription matches; CSV resolved via PackageManifest

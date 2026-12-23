@@ -1,0 +1,25 @@
+---
+# An operator entry without nsname falls back to the role default
+# namespace. Nothing of the package exists there, so the run is a no-op
+# with an informational skip entry - not a failure (fresh install path).
+ocp_operator_reset_operators:
+  - name: cluster-logging
+    catalog: redhat-operators
+
+reset_namespaces: [openshift-operators]
+
+reset_subscriptions: []
+reset_csvs: []
+reset_installplans: []
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates: []
+  reset_csv_candidates: []
+  reset_plan_candidates: []
+  reset_skip_log:
+    - operator: cluster-logging
+      namespace: openshift-operators
+      object: ClusterServiceVersion
+      reason: note-no-csv-present
+      detail: operator not installed in this namespace; nothing to reset

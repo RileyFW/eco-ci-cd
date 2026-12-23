@@ -1,0 +1,208 @@
+---
+# Pure per-namespace InstallPlan ownership resolution for ocp_operator_reset.
+# No cluster access: inputs are facts set by tasks/main.yml (or a unit-test
+# fixture). An InstallPlan is a deletion candidate only when it is
+# unambiguously owned by the reset: every CSV it installs belongs to the
+# reset scope for the namespace, no Subscription outside the reset
+# references it (via status.installPlanRef or the legacy status.installplan
+# object/string reference), and every metadata.ownerReferences entry is
+# internal - kind/apiVersion of the Subscription type and name/uid exactly
+# matching one of the selected Subscription deletion candidates in the
+# namespace. Any unknown or external owner, or ambiguity, is logged and
+# skipped (fail closed).
+#
+# Inputs (per include):
+#   reset_ns - namespace being resolved
+# Shared inputs:
+#   reset_installplans            - InstallPlans in target namespaces
+#   reset_subscriptions           - every Subscription
+#   reset_subscription_candidates - accepted Subscription deletions so far
+#   reset_csv_candidates          - accepted CSV deletions so far
+#   reset_plan_candidates / reset_skip_log - collections so far
+# Appends to reset_plan_candidates and reset_skip_log.
+
+- name: Collect CSV names accepted for deletion in this namespace
+  ansible.builtin.set_fact:
+    reset_ns_scope_csvs: >-
+      {{ reset_csv_candidates
+         | selectattr('namespace', 'equalto', reset_ns)
+         | map(attribute='name') | list }}
+
+- name: Collect Subscription names accepted for deletion in this namespace
+  ansible.builtin.set_fact:
+    reset_ns_scope_subs: >-
+      {{ reset_subscription_candidates
+         | selectattr('namespace', 'equalto', reset_ns)
+         | map(attribute='name') | list }}
+
+- name: Find InstallPlans in this namespace
+  ansible.builtin.set_fact:
+    reset_ns_plans: >-
+      {{ reset_installplans
+         | selectattr('metadata.namespace', 'equalto', reset_ns)
+         | list }}
+
+- name: Initialize per-namespace owner state
+  ansible.builtin.set_fact:
+    reset_ns_owner_names_by_uid: {}
+    reset_ns_external_owner_plans: []
+
+- name: Map candidate Subscription owners by uid
+  loop: "{{ reset_subscription_candidates | selectattr('namespace', 'equalto', reset_ns) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  ansible.builtin.set_fact:
+    reset_ns_owner_names_by_uid: "{{ reset_ns_owner_names_by_uid | combine({item.uid: item.name}) }}"
+
+- name: Collect plan names referenced by Subscriptions outside the reset
+  ansible.builtin.set_fact:
+    reset_ns_referenced_plan_names: >-
+      {{ (reset_subscriptions
+          | selectattr('metadata.namespace', 'equalto', reset_ns)
+          | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+          | selectattr('status', 'defined')
+          | selectattr('status.installPlanRef', 'defined')
+          | selectattr('status.installPlanRef.name', 'defined')
+          | map(attribute='status.installPlanRef.name') | list)
+         + (reset_subscriptions
+            | selectattr('metadata.namespace', 'equalto', reset_ns)
+            | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+            | selectattr('status', 'defined')
+            | selectattr('status.installplan', 'defined')
+            | selectattr('status.installplan.name', 'defined')
+            | map(attribute='status.installplan.name') | list)
+         + (reset_subscriptions
+            | selectattr('metadata.namespace', 'equalto', reset_ns)
+            | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+            | selectattr('status', 'defined')
+            | selectattr('status.installplan', 'defined')
+            | selectattr('status.installplan', 'string')
+            | map(attribute='status.installplan') | list) }}
+
+- name: Collect InstallPlans with unknown or external owners
+  vars:
+    reset_plan_owner_item: "{{ item.0 }}"
+    reset_plan_owner_ref: "{{ item.1 }}"
+  loop: "{{ reset_ns_plans | subelements('metadata.ownerReferences', True) }}"
+  loop_control:
+    label: "{{ item.0.metadata.name }} -> {{ item.1.kind | default('?') }}/{{ item.1.name | default('?') }}"
+  when: >-
+    not (
+      (reset_plan_owner_ref.kind | default('')) == 'Subscription'
+      and (reset_plan_owner_ref.apiVersion | default('')) == 'operators.coreos.com/v1alpha1'
+      and (reset_plan_owner_ref.name | default('')) != ''
+      and (reset_plan_owner_ref.uid | default('')) != ''
+      and (reset_ns_owner_names_by_uid[reset_plan_owner_ref.uid] | default('')) == reset_plan_owner_ref.name
+    )
+  ansible.builtin.set_fact:
+    reset_ns_external_owner_plans: "{{ reset_ns_external_owner_plans + [reset_plan_owner_item.metadata.name] }}"
+
+- name: Accept unambiguously owned InstallPlans
+  loop: "{{ reset_ns_plans }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - item.spec.clusterServiceVersionNames | default([]) | length > 0
+    - (item.spec.clusterServiceVersionNames | default([]) | difference(reset_ns_scope_csvs)) | length == 0
+    - item.metadata.name not in reset_ns_referenced_plan_names
+    - item.metadata.name not in reset_ns_external_owner_plans
+  ansible.builtin.set_fact:
+    reset_plan_candidates: >-
+      {{ reset_plan_candidates + [{
+        'name': item.metadata.name,
+        'namespace': item.metadata.namespace,
+        'uid': item.metadata.uid
+      }] }}
+
+- name: Skip InstallPlans that install no CSVs
+  loop: "{{ reset_ns_plans }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - item.spec.clusterServiceVersionNames | default([]) | length == 0
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': '',
+        'namespace': reset_ns,
+        'object': 'InstallPlan',
+        'reason': 'skipped-plan-no-cluster-service-version-names',
+        'detail': item.metadata.name
+      }] }}
+
+- name: Skip InstallPlans containing CSVs outside the reset scope
+  loop: "{{ reset_ns_plans }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - item.spec.clusterServiceVersionNames | default([]) | length > 0
+    - (item.spec.clusterServiceVersionNames | default([]) | difference(reset_ns_scope_csvs)) | length > 0
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': '',
+        'namespace': reset_ns,
+        'object': 'InstallPlan',
+        'reason': 'skipped-plan-csvs-outside-reset-scope',
+        'detail': item.spec.clusterServiceVersionNames | default([]) | difference(reset_ns_scope_csvs) | list
+      }] }}
+
+- name: Skip InstallPlans referenced by Subscriptions outside the reset
+  loop: "{{ reset_ns_plans }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - item.spec.clusterServiceVersionNames | default([]) | length > 0
+    - (item.spec.clusterServiceVersionNames | default([]) | difference(reset_ns_scope_csvs)) | length == 0
+    - item.metadata.name in reset_ns_referenced_plan_names
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': '',
+        'namespace': reset_ns,
+        'object': 'InstallPlan',
+        'reason': 'skipped-plan-referenced-by-other-subscription',
+        'detail': (reset_subscriptions
+                   | selectattr('metadata.namespace', 'equalto', reset_ns)
+                   | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+                   | selectattr('status', 'defined')
+                   | selectattr('status.installPlanRef', 'defined')
+                   | selectattr('status.installPlanRef.name', 'defined')
+                   | selectattr('status.installPlanRef.name', 'equalto', item.metadata.name)
+                   | map(attribute='metadata.name') | list)
+                  + (reset_subscriptions
+                     | selectattr('metadata.namespace', 'equalto', reset_ns)
+                     | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+                     | selectattr('status', 'defined')
+                     | selectattr('status.installplan', 'defined')
+                     | selectattr('status.installplan.name', 'defined')
+                     | selectattr('status.installplan.name', 'equalto', item.metadata.name)
+                     | map(attribute='metadata.name') | list)
+                  + (reset_subscriptions
+                     | selectattr('metadata.namespace', 'equalto', reset_ns)
+                     | rejectattr('metadata.name', 'in', reset_ns_scope_subs)
+                     | selectattr('status', 'defined')
+                     | selectattr('status.installplan', 'defined')
+                     | selectattr('status.installplan', 'string')
+                     | selectattr('status.installplan', 'equalto', item.metadata.name)
+                     | map(attribute='metadata.name') | list)
+      }] }}
+
+- name: Skip InstallPlans with unknown or external owners
+  loop: "{{ reset_ns_plans }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - item.spec.clusterServiceVersionNames | default([]) | length > 0
+    - (item.spec.clusterServiceVersionNames | default([]) | difference(reset_ns_scope_csvs)) | length == 0
+    - item.metadata.name not in reset_ns_referenced_plan_names
+    - item.metadata.name in reset_ns_external_owner_plans
+  ansible.builtin.set_fact:
+    reset_skip_log: >-
+      {{ reset_skip_log + [{
+        'operator': '',
+        'namespace': reset_ns,
+        'object': 'InstallPlan',
+        'reason': 'skipped-plan-owned-externally',
+        'detail': item.metadata.ownerReferences
+      }] }}

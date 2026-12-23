@@ -1,0 +1,17 @@
+galaxy_info:
+  author: Telco Verification CI
+  description: >-
+    OLM-only reset for explicitly selected operators: deletes the matched
+    Subscription, the unambiguously owned InstallPlans, and the owned
+    ClusterServiceVersions. Custom Resources, CRDs, namespaces, OperatorGroups
+    and CatalogSources are never removed. Included by
+    playbooks/deploy-ocp-operators.yml for the preview/reinstall reset modes.
+  company: Red Hat
+  license: Apache-2.0
+  min_ansible_version: "2.9"
+  galaxy_tags:
+    - openshift
+    - kubernetes
+    - operator
+    - olm
+dependencies: []

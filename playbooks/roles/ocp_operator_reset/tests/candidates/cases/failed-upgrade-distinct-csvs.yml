@@ -1,0 +1,52 @@
+---
+# Failed upgrade: the Subscription points at a new CSV (currentCSV) while
+# the old one (installedCSV) is still running. Both CSVs are resolved and
+# vetted independently - the broken new CSV (phase Failed) is reset, not
+# skipped; only copies or externally referenced CSVs are skipped - so
+# neither lingers and the plan covering both is deleted.
+ocp_operator_reset_operators:
+  - name: ptp-operator
+    catalog: redhat-operators
+    nsname: openshift-ptp
+
+reset_namespaces: [openshift-ptp]
+
+reset_subscriptions:
+  - metadata: {name: ptp-operator, namespace: openshift-ptp, uid: sub-uid-1}
+    spec: {name: ptp-operator, channel: stable}
+    status: {currentCSV: ptp-operator.v4.20.0, installedCSV: ptp-operator.v4.19.0}
+
+reset_csvs:
+  - metadata: {name: ptp-operator.v4.19.0, namespace: openshift-ptp, uid: csv-uid-old}
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: ptp-operator.v4.20.0, namespace: openshift-ptp, uid: csv-uid-new}
+    spec: {}
+    status: {phase: Failed}
+
+reset_installplans:
+  - metadata: {name: install-ptp-upgrade, namespace: openshift-ptp, uid: plan-uid-1}
+    spec:
+      clusterServiceVersionNames: [ptp-operator.v4.19.0, ptp-operator.v4.20.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: ptp-operator
+      namespace: openshift-ptp
+      uid: sub-uid-1
+      package: ptp-operator
+  reset_csv_candidates:
+    - name: ptp-operator.v4.19.0
+      namespace: openshift-ptp
+      uid: csv-uid-old
+    - name: ptp-operator.v4.20.0
+      namespace: openshift-ptp
+      uid: csv-uid-new
+  reset_plan_candidates:
+    - name: install-ptp-upgrade
+      namespace: openshift-ptp
+      uid: plan-uid-1
+  reset_skip_log: []

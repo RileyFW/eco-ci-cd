@@ -1,0 +1,6 @@
+---
+# The role must fail closed on an empty operator selection.
+ocp_operator_reset_mode: reinstall
+ocp_operator_reset_operators: []
+
+expect_failure: true

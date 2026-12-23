@@ -1,0 +1,66 @@
+---
+# Independent protection per resolved CSV: during a failed upgrade the old
+# CSV (installedCSV) is safe to delete, but the new CSV (currentCSV) is
+# referenced by another Subscription in the namespace. Only the new CSV is
+# skipped, and the plan installing it is skipped with it, while the old CSV
+# and its plan are reset.
+ocp_operator_reset_operators:
+  - name: sriov-network-operator
+    catalog: redhat-operators
+    nsname: openshift-sriov-network-operator
+
+reset_namespaces: [openshift-sriov-network-operator]
+
+reset_subscriptions:
+  - metadata: {name: sriov-network-operator, namespace: openshift-sriov-network-operator, uid: sub-uid-1}
+    spec: {name: sriov-network-operator, channel: stable}
+    status: {currentCSV: sriov.v4.20.0, installedCSV: sriov.v4.19.0}
+  - metadata: {name: manual-sriov-subscription, namespace: openshift-sriov-network-operator, uid: sub-uid-2}
+    spec: {name: sriov-network-operator-manual, channel: stable}
+    status: {currentCSV: sriov.v4.20.0, installedCSV: sriov.v4.20.0}
+
+reset_csvs:
+  - metadata: {name: sriov.v4.19.0, namespace: openshift-sriov-network-operator, uid: csv-uid-old}
+    spec: {}
+    status: {phase: Succeeded}
+  - metadata: {name: sriov.v4.20.0, namespace: openshift-sriov-network-operator, uid: csv-uid-new}
+    spec: {}
+    status: {phase: Failed}
+
+reset_installplans:
+  - metadata: {name: install-sriov-old, namespace: openshift-sriov-network-operator, uid: plan-uid-old}
+    spec:
+      clusterServiceVersionNames: [sriov.v4.19.0]
+      approved: true
+  - metadata: {name: install-sriov-new, namespace: openshift-sriov-network-operator, uid: plan-uid-new}
+    spec:
+      clusterServiceVersionNames: [sriov.v4.20.0]
+      approved: true
+
+reset_packagemanifests: []
+
+expected_facts:
+  reset_subscription_candidates:
+    - name: sriov-network-operator
+      namespace: openshift-sriov-network-operator
+      uid: sub-uid-1
+      package: sriov-network-operator
+  reset_csv_candidates:
+    - name: sriov.v4.19.0
+      namespace: openshift-sriov-network-operator
+      uid: csv-uid-old
+  reset_plan_candidates:
+    - name: install-sriov-old
+      namespace: openshift-sriov-network-operator
+      uid: plan-uid-old
+  reset_skip_log:
+    - operator: sriov-network-operator
+      namespace: openshift-sriov-network-operator
+      object: ClusterServiceVersion
+      reason: skipped-csv-referenced-by-other-subscription
+      detail: [manual-sriov-subscription]
+    - operator: ""
+      namespace: openshift-sriov-network-operator
+      object: InstallPlan
+      reason: skipped-plan-csvs-outside-reset-scope
+      detail: [sriov.v4.20.0]
